@@ -1,0 +1,83 @@
+name: Test Taif on Windows
+on:
+  push:
+    branches: [preview/taif-1.0.10]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack reviewed candidate
+        shell: pwsh
+        run: Expand-Archive -LiteralPath Taif-1.0.10-Preview-Changes.zip -DestinationPath . -Force
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install -r Source/requirements.txt PyInstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install ffmpeg innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Command ffmpeg, ffprobe -ErrorAction Stop
+      - name: Run media and UI checks
+        shell: pwsh
+        working-directory: Source
+        run: |
+          python -m unittest discover -s tests -p desktop_update_test.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/ffmpeg_tools_test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build standalone Windows executable
+        shell: cmd
+        run: Installation\build_exe.bat --ci
+      - name: Test the packaged window
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'TaifSmoke'
+          $proc = Start-Process -FilePath 'Installation/dist/ProMediaDownloader.exe' -PassThru
+          try {
+            $win = $null
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 750
+              $win = Get-Process -Name ProMediaDownloader -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+              if ($win) { break }
+              if ($proc.HasExited) { throw 'Application exited before opening a window.' }
+            }
+            if (!$win) { throw 'No packaged application window was found.' }
+          } finally {
+            Get-Process -Name ProMediaDownloader -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $compiler = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6/ISCC.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$compiler) { throw 'Inno Setup compiler not found.' }
+          & $compiler Installation/installer/taif_setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture actual desktop UI
+        continue-on-error: true
+        working-directory: Source
+        run: python tests/capture_ui_windows.py ../Installation/dist/screenshots
+      - name: Compute artifact checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem Installation/dist/*.exe | ForEach-Object {
+            (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower() + '  ' + $_.Name
+          } | Set-Content -Encoding ascii Installation/dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Taif-1.0.10-Windows-x64
+          path: |
+            Installation/dist/*.exe
+            Installation/dist/SHA256SUMS.txt
+            Installation/dist/screenshots/*.png
+          if-no-files-found: error
